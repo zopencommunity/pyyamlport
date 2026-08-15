@@ -1,5 +1,5 @@
 # bump: pyyaml-version /PYYAML_VERSION="(.*)"/ https://github.com/yaml/pyyaml.git|semver:*
-PYYAML_VERSION="6.0.3"
+PYYAML_VERSION="11"
 
 ###
 ### Build control file for the pyyaml port
