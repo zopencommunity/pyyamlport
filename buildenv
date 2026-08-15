@@ -1,0 +1,264 @@
+# bump: pyyaml-version /PYYAML_VERSION="(.*)"/ https://github.com/yaml/pyyaml.git|semver:*
+PYYAML_VERSION="6.0.3"
+
+###
+### Build control file for the pyyaml port
+###
+### PyYAML is the YAML parser most Python tooling reaches for. buildbot,
+### cookiecutter, rst2pdf and snowflake all want it.
+###
+### It installs from its sdist here without any port -- but as pure Python. The
+### C extension is optional and the build falls back silently when it cannot
+### find libyaml, so nothing fails and nothing says so; yaml.load is simply
+### several times slower and yaml.CLoader does not exist. The point of this port
+### is the extension, so it builds against the libyaml zopen already ships.
+###
+
+export ZOPEN_PROJECT_NAME="pyyaml"
+export ZOPEN_BUILD_LINE="STABLE"
+export ZOPEN_CATEGORIES="development library"
+
+export ZOPEN_STABLE_URL="https://github.com/yaml/pyyaml.git"
+export ZOPEN_STABLE_TAG="${PYYAML_VERSION}"
+export ZOPEN_DEV_URL="https://github.com/yaml/pyyaml.git"
+
+export ZOPEN_STABLE_DEPS="check_python libyaml"
+export ZOPEN_DEV_DEPS="check_python libyaml"
+export ZOPEN_RUNTIME_DEPS="check_python libyaml"
+
+export ZOPEN_BUILD_SYSTEM="Python"
+
+zopen_get_version() {
+  echo "${PYYAML_VERSION}"
+}
+
+zopen_pre_build() {
+  # Insist on the C extension rather than letting the build decide.
+  #
+  # PyYAML treats libyaml as optional: if the extension does not compile it
+  # drops it and produces a working pure Python wheel. That failure is silent by
+  # design, so a port that merely built "successfully" could ship exactly what
+  # pip already produces from the sdist -- which is the situation this port
+  # exists to fix. PYYAML_FORCE_LIBYAML makes the build fail instead of falling
+  # back, so a broken link is a build error rather than a slower wheel.
+  export PYYAML_FORCE_LIBYAML=1
+
+  _libyaml="${LIBYAML_HOME:-}"
+  if [ -z "${_libyaml}" ] || [ ! -f "${_libyaml}/include/yaml.h" ]; then
+    printError "libyaml not found; ZOPEN_STABLE_DEPS should have installed it"
+  fi
+
+  # Set on CFLAGS and LDFLAGS directly. ZOPEN_EXTRA_CFLAGS is composed into the
+  # flags for the configure and make path and never reaches a setuptools-driven
+  # build, and zopen_init runs before zopen-build sets CFLAGS itself, so a value
+  # exported there is overwritten before it is used.
+  export CFLAGS="-I${_libyaml}/include ${CFLAGS}"
+  export LDFLAGS="-L${_libyaml}/lib ${LDFLAGS}"
+
+  printInfo "Building against libyaml in ${_libyaml}"
+  return 0
+}
+
+zopen_python_test() {
+  PYYAML_EXPECTED_VERSION="${PYYAML_VERSION}" python - <<'PYEOF'
+import os
+import sys
+import sysconfig
+
+# Exercise the installed wheel rather than the checkout, which would otherwise
+# shadow it and let the tests pass against source that was never packaged.
+#
+# realpath on both sides: /tmp is a symlink to /$SYSNAME/tmp here, so a path
+# spelled /tmp/... and a working directory of /S0W1/tmp/... are the same place
+# while abspath compares them as different.
+_here = os.path.realpath(os.getcwd())
+sys.path = [p for p in sys.path
+            if p not in ("", ".") and os.path.realpath(p) != _here]
+
+failures = 0
+total = 0
+
+
+def check(label, fn):
+    global failures, total
+    total += 1
+    try:
+        if fn():
+            print("PASS:", label)
+        else:
+            print("FAIL:", label, file=sys.stderr)
+            failures += 1
+    except Exception as exc:
+        print("FAIL:", label, "-", exc, file=sys.stderr)
+        failures += 1
+
+
+try:
+    import yaml
+except ImportError as exc:
+    print("FAIL: import yaml -", exc, file=sys.stderr)
+    print("pyyaml FAILED to import on Python %s" % sys.version.split()[0])
+    sys.exit(1)
+
+import importlib.metadata
+
+check("imported from the installed wheel, not the source tree",
+      lambda: os.path.realpath(yaml.__file__).startswith(
+          os.path.realpath(sysconfig.get_paths()["purelib"])))
+
+check("version is the one this port builds",
+      lambda: importlib.metadata.version("PyYAML")
+      == os.environ["PYYAML_EXPECTED_VERSION"])
+
+# The whole point of the port. Every round-trip check below passes on the pure
+# Python fallback, so without these three a wheel with no extension at all would
+# look perfectly healthy -- which is exactly what pip produces from the sdist.
+check("the _yaml C extension is importable",
+      lambda: __import__("yaml._yaml") is not None)
+
+check("CLoader and CDumper exist",
+      lambda: hasattr(yaml, "CLoader") and hasattr(yaml, "CDumper"))
+
+
+def cloader_is_the_c_one():
+    # CLoader itself lives in yaml.cyaml -- it is a Python class combining the
+    # compiled parser with the constructors -- so checking its __module__ proves
+    # nothing. What matters is that it inherits from the extension's CParser.
+    import yaml._yaml
+    return issubclass(yaml.CLoader, yaml._yaml.CParser)
+
+
+check("CLoader comes from the compiled module", cloader_is_the_c_one)
+
+
+def round_trip_through_c():
+    doc = {"name": "zopen", "versions": [3.12, 3.13, 3.14],
+           "nested": {"a": True, "b": None}}
+    text = yaml.dump(doc, Dumper=yaml.CDumper)
+    return yaml.load(text, Loader=yaml.CLoader) == doc
+
+
+check("round trip through CDumper and CLoader", round_trip_through_c)
+
+
+def c_and_python_agree():
+    # The C and pure Python paths must parse identically, or swapping loaders
+    # would change behaviour rather than only speed.
+    text = """
+name: zopen
+count: 42
+ratio: 2.5
+enabled: true
+missing: null
+items:
+  - one
+  - two
+mapping:
+  key: value
+"""
+    return yaml.load(text, Loader=yaml.CLoader) == \
+        yaml.load(text, Loader=yaml.SafeLoader)
+
+
+check("the C and pure Python loaders agree", c_and_python_agree)
+
+
+def scalar_types():
+    text = "i: 7\nf: 1.5\nb: yes\nn: ~\ns: plain\nq: \"quoted\"\n"
+    got = yaml.load(text, Loader=yaml.CLoader)
+    return got == {"i": 7, "f": 1.5, "b": True, "n": None,
+                   "s": "plain", "q": "quoted"}
+
+
+check("scalar types resolve correctly through the C loader", scalar_types)
+
+
+def non_ascii():
+    # Escapes rather than literals: this script is read from stdin on an EBCDIC
+    # platform and a literal would not survive the trip.
+    doc = {"cafe": "caf\u00e9", "cjk": "\u4e2d\u6587"}
+    text = yaml.dump(doc, Dumper=yaml.CDumper, allow_unicode=True)
+    return yaml.load(text, Loader=yaml.CLoader) == doc
+
+
+check("non-ascii text round trips through the C path", non_ascii)
+
+
+def multi_document():
+    text = "---\na: 1\n---\nb: 2\n"
+    return list(yaml.load_all(text, Loader=yaml.CLoader)) == [{"a": 1}, {"b": 2}]
+
+
+check("multiple documents in one stream", multi_document)
+
+
+def rejects_malformed():
+    try:
+        yaml.load("a:\n  - b\n c: broken indent\n", Loader=yaml.CLoader)
+    except yaml.YAMLError:
+        return True
+    return False
+
+
+check("malformed YAML raises through the C loader", rejects_malformed)
+
+
+def safe_load_refuses_arbitrary_objects():
+    # safe_load must not construct arbitrary Python objects. This is a security
+    # property, not a formatting one, so it is worth stating on every platform.
+    try:
+        yaml.safe_load("!!python/object/apply:os.system ['echo hi']")
+    except yaml.YAMLError:
+        return True
+    return False
+
+
+check("safe_load refuses to construct arbitrary objects",
+      safe_load_refuses_arbitrary_objects)
+
+
+def large_document():
+    doc = {"rows": [{"id": i, "name": "row-%d" % i} for i in range(5000)]}
+    text = yaml.dump(doc, Dumper=yaml.CDumper)
+    return yaml.load(text, Loader=yaml.CLoader) == doc
+
+
+check("a five-thousand row document round trips", large_document)
+
+print()
+print("pyyaml %s on Python %s  --  %d passed, %d failed" % (
+    importlib.metadata.version("PyYAML"),
+    sys.version.split()[0], total - failures, failures))
+sys.exit(1 if failures else 0)
+PYEOF
+}
+
+zopen_check_results() {
+  dir="$1"; pfx="$2"; chk="${dir}/${pfx}_check.log"
+  # No "|| echo 0": grep -c prints 0 when nothing matches and also exits 1, so
+  # the fallback appends a second zero and the arithmetic dies with FSUM9224.
+  passed=$(grep -c "^PASS:" "${chk}" 2>/dev/null)
+  failed=$(grep -c "^FAIL:" "${chk}" 2>/dev/null)
+  passed=${passed:-0}
+  failed=${failed:-0}
+  total=$((passed + failed))
+
+  # An interpreter whose test script dies before the first check contributes no
+  # PASS and no FAIL, so counting those alone would score a crash as a clean run.
+  interpreters=$(grep -c "^pyyaml .* on Python" "${chk}" 2>/dev/null)
+  interpreters=${interpreters:-0}
+  expected=$(echo "${ZOPEN_PYTHON_VERSIONS:-3.12 3.13 3.14}" | wc -w | tr -d ' ')
+  if [ "${interpreters}" -lt "${expected}" ]; then
+    silent=$((expected - interpreters))
+    failed=$((failed + silent))
+    total=$((total + silent))
+  fi
+
+  echo "actualFailures:${failed}"
+  echo "totalTests:${total}"
+  echo "expectedFailures:0"
+}
+
+zopen_append_to_validate_install() {
+  echo "python3 -c \"import yaml, yaml._yaml; assert yaml.load(yaml.dump({'a': 1}, Dumper=yaml.CDumper), Loader=yaml.CLoader) == {'a': 1}; import importlib.metadata; print('pyyaml', importlib.metadata.version('PyYAML'), 'with CLoader')\""
+}
